@@ -8,3 +8,5 @@ The musicassistant/ Music Assistant API client (models, transport, command
 client, auth helper) is vendored from the same commit into
 com.rar.hearth.sendspin.musicassistant, trimmed to library browse/search/queue
 (no podcasts/audiobooks/playlist-editing/WebRTC/proxy).
+Later upstream fixes ported individually: 9f2f72a3 (never play undecodable audio
+as PCM), d617f328 (mDNS address choice), e95c989f (report local closes).

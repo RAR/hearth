@@ -497,18 +497,9 @@ class SendspinEndpoint(
             decoderReady = true
             Log.i(TAG, "Audio decoder created: ${t.codec}")
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to create decoder for ${t.codec}, falling back to PCM", e)
-            try {
-                val fallback = AudioDecoderFactory.create("pcm")
-                fallback.configure(t.sampleRate, t.channels, t.bitDepth)
-                audioDecoder = fallback
-                currentCodec = "pcm"
-                decoderReady = true
-            } catch (fallbackEx: Exception) {
-                Log.e(TAG, "PCM fallback decoder also failed", fallbackEx)
-                audioDecoder = null
-                decoderReady = false
-            }
+            // Silence, not a PCM fallback: compressed bytes played as PCM are full-scale noise.
+            Log.e(TAG, "Failed to create decoder for ${t.codec}; dropping this stream's audio", e)
+            decoderReady = false
         }
     }
 

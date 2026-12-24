@@ -1004,7 +1004,9 @@ class SendSpin(
             handshakeComplete = false
             stopTimeSync()
 
-            // Clean up old transport
+            // Clean up old transport. Detached first: destroy() reports a normal (1000) close,
+            // which would read as "session ended" and cancel this very reconnect.
+            transport?.setListener(null)
             transport?.destroy()
             transport = null
 

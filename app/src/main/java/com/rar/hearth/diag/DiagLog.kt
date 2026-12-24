@@ -1,6 +1,7 @@
 package com.rar.hearth.diag
 
 import android.os.Process
+import android.os.SystemClock
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.PrintWriter
@@ -47,22 +48,21 @@ object DiagLog {
         if (pump != null) return
         val pid = Process.myPid()
         pump = Thread({
-            runCatching {
-                val proc = ProcessBuilder(
-                    "logcat", "-v", "time", "-T", "1", "--pid=$pid", *FILTERS,
-                )
-                    .redirectErrorStream(true)
-                    .start()
-                BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
-                    while (true) {
-                        val line = reader.readLine() ?: break
-                        log.append(line)
-                    }
+            var delayMs = MIN_RESTART_MS
+            while (true) {
+                val startedAt = SystemClock.elapsedRealtime()
+                val error = runCatching { pumpOnce(log, pid) }.exceptionOrNull()
+                if (error != null) {
+                    // No logcat binary, or the ROM refuses it. The file log still works for
+                    // the crash handler and the banner; just note why it looks sparse.
+                    log.append("!! logcat pump unavailable: ${error.javaClass.simpleName}: ${error.message}")
+                    return@Thread
                 }
-            }.onFailure {
-                // No logcat binary, or the ROM refuses it. The file log still works for
-                // the crash handler and the banner; just note why it looks sparse.
-                log.append("!! logcat pump unavailable: ${it.javaClass.simpleName}: ${it.message}")
+                // logcat exits when logd restarts or drops a slow reader. Without a restart the
+                // file silently stops recording for the rest of the process's life.
+                delayMs = nextRestartDelayMs(delayMs, SystemClock.elapsedRealtime() - startedAt)
+                log.append("!! logcat pump ended; restarting in ${delayMs / 1000}s")
+                Thread.sleep(delayMs)
             }
         }, "hearth-logcat").apply {
             isDaemon = true
@@ -71,6 +71,41 @@ object DiagLog {
             start()
         }
     }
+
+    /** Copy one logcat process's output into [log] until it exits. */
+    private fun pumpOnce(log: FileLog, pid: Int) {
+        val proc = ProcessBuilder(
+            "logcat", "-v", "time", "-T", "1", "--pid=$pid", *FILTERS,
+        )
+            .redirectErrorStream(true)
+            .start()
+        try {
+            BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (!isNoise(line)) log.append(line)
+                }
+            }
+        } finally {
+            proc.destroy()
+        }
+    }
+
+    /**
+     * The Echo graphics HAL stamps vsync slightly ahead of the clock, and Choreographer complains
+     * each time: up to 64% of the retained log, none of it actionable. Matched on content rather
+     * than filtered by tag, because the same tag's "Skipped N frames" is real evidence of jank.
+     */
+    internal fun isNoise(line: String): Boolean =
+        line.contains("/Choreographer(") && line.contains("ms in the future!")
+
+    /** Double the wait after a quick exit, up to a cap; start over once a run proved healthy. */
+    internal fun nextRestartDelayMs(previousMs: Long, ranMs: Long): Long =
+        if (ranMs >= HEALTHY_RUN_MS) MIN_RESTART_MS else minOf(previousMs * 2, MAX_RESTART_MS)
+
+    private const val MIN_RESTART_MS = 5_000L
+    private const val MAX_RESTART_MS = 300_000L
+    private const val HEALTHY_RUN_MS = 60_000L
 
     /**
      * Record uncaught exceptions to [log] before the process dies, then hand off to

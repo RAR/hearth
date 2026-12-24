@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -14,6 +15,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.io.IOException
 
 /**
  * Downloads a release APK and hands it to Android's package installer. Follows
@@ -55,9 +57,13 @@ class ApkUpdater(
     }
 
     private suspend fun run(url: String) {
-        val apk = download(url)
-        if (apk == null) {
-            fail("download failed")
+        val apk = try {
+            download(url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "APK download failed", e)
+            fail(describeDownloadFailure(e))
             return
         }
         _status.value = _status.value.copy(stage = UpdateStage.VERIFYING, progressPct = 100)
@@ -95,14 +101,15 @@ class ApkUpdater(
         }
     }
 
-    private suspend fun download(url: String): File? = withContext(Dispatchers.IO) {
+    /** Fetch [url] to the staging dir. Throws on any failure, leaving no temp file behind. */
+    private suspend fun download(url: String): File = withContext(Dispatchers.IO) {
         val tmp = File(stagingDir, "update.apk.tmp")
         val out = File(stagingDir, "update.apk")
         tmp.delete(); out.delete()
         runCatching {
             http.newCall(Request.Builder().url(url).build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val body = resp.body ?: return@withContext null
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val body = resp.body ?: throw IOException("empty response")
                 val total = body.contentLength()
                 var read = 0L
                 body.byteStream().use { input ->
@@ -122,12 +129,11 @@ class ApkUpdater(
                     }
                 }
             }
-        }.getOrElse {
+        }.onFailure {
             tmp.delete()
-            if (it is CancellationException) throw it
-            return@withContext null
+            throw it
         }
-        if (!tmp.renameTo(out)) { tmp.delete(); return@withContext null }
+        if (!tmp.renameTo(out)) { tmp.delete(); throw IOException("could not stage the APK") }
         out
     }
 
@@ -185,6 +191,8 @@ class ApkUpdater(
     }
 
     companion object {
+        private const val TAG = "ApkUpdater"
+
         /**
          * The ApkUpdater instance with a session currently committed and awaiting the system's
          * terminal callback. InstallStatusReceiver runs in this same process (it is not exported

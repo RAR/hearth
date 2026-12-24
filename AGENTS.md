@@ -173,7 +173,14 @@ Landscape kiosk only. The fleet spans Android 8.1 → 13, which is why `minSdk` 
 | **Echo Show 8** | LineageOS 18.1 / Android 11 (30) | MT8183 | 1280×800 |
 | **Lenovo Tab M9** | Android 13 (33) | — | 1340×800 |
 | **Shelly Wall Display E500** | Android 8.1 (27) | Unisoc | 1280×800 |
+| **Meta Portal (omni, 2nd-gen)** | Android 10 (29), root-provisioned | Qualcomm QCS605 | 1280×800 |
 
+- The **Meta Portal** runs stock Meta firmware and is root-provisioned infra-only
+  (GhostLock exploit; no Device Owner) so Hearth installs as a non-Meta app and
+  holds the HOME role via `set-home-activity`. Reach it over persistent wireless
+  ADB at `10.75.1.114:5555` — USB only exposes an accessory interface. It must
+  stay on its current firmware build: OTA is blocked, and an update would patch
+  the exploit with no downgrade path.
 - The **Shelly Wall Display sets the API floor.** It is the only API-27 device;
   anything below `Build.VERSION_CODES.P` must stay off the `ImageDecoder` path
   (`photos/ImageDecoderPhotos.kt` is isolated for exactly this reason — see the

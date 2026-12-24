@@ -20,7 +20,7 @@ import kotlin.concurrent.thread
  */
 class TimerChime(private val assetFd: (String) -> AssetFileDescriptor? = { null }) {
     @Volatile private var playing = false
-    private var worker: Thread? = null
+    @Volatile private var activeRun: Any? = null
     private var player: MediaPlayer? = null
 
     /**
@@ -58,6 +58,11 @@ class TimerChime(private val assetFd: (String) -> AssetFileDescriptor? = { null 
             fd.close()
             mp.isLooping = true
             mp.setVolume(volume / 100f, volume / 100f)
+            mp.setOnErrorListener { failed, what, extra ->
+                Log.w(TAG, "alarm player error what=$what extra=$extra; falling back to synth")
+                onAssetError(failed, volume)
+                true
+            }
             mp.prepare()                            // synchronous; the bundled files are small
             mp.start()
             player = mp
@@ -70,45 +75,68 @@ class TimerChime(private val assetFd: (String) -> AssetFileDescriptor? = { null 
         }
     }
 
-    /** Synthesized AudioTrack loop -- the prime-before-play HAL recipe. Unchanged from the
-     *  no-asset implementation; used for synthesized tones and as the asset-failure fallback. */
+    /**
+     * The MediaPlayer died mid-alarm (typically the media/audio server restarting). Nothing would
+     * restart it and the alert would stay on screen in silence, so carry on with the synth loop.
+     */
+    @Synchronized
+    private fun onAssetError(mp: MediaPlayer, volume: Int) {
+        if (player !== mp) return                   // already stopped, or a later alarm's player
+        runCatching { mp.release() }
+        player = null
+        if (playing) startSynthLoop("twotone", volume)
+    }
+
+    /**
+     * Synthesized AudioTrack loop -- the prime-before-play HAL recipe; used for synthesized tones
+     * and as the asset-failure fallback. A track that cannot be opened or stops accepting audio is
+     * rebuilt until [stop]: after an audio-server restart only a new track makes sound.
+     */
     private fun startSynthLoop(tone: String, volume: Int) {
-        worker = thread(name = "TimerChime", isDaemon = true) {
+        // Identifies this run, so a worker still unwinding (or waiting to retry) from the previous
+        // alarm exits instead of resuming when the next one sets [playing] again.
+        val run = Any()
+        activeRun = run
+        val alive = { playing && activeRun === run }
+        thread(name = "TimerChime", isDaemon = true) {
             val rate = 22050
             val cycle = ToneGenerator.render(tone, volume, rate)
-            val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-            val track = try {
-                @Suppress("DEPRECATION")
-                AudioTrack(
-                    AudioManager.STREAM_ALARM, rate, AudioFormat.CHANNEL_OUT_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, cycle.size * 2), AudioTrack.MODE_STREAM,
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "chime init failed", e); playing = false; return@thread
-            }
-            try {
-                // Prime one full cycle BEFORE play(): this device's HAL renders a track that
-                // was started on an empty buffer silently until further writes arrive, which
-                // swallowed the first alarm cycle. The buffer holds exactly one cycle, so this
-                // write fills it while stopped; subsequent loop writes block-and-pace as before.
-                var primed = 0
-                while (playing && primed < cycle.size) {
-                    val n = track.write(cycle, primed, cycle.size - primed)
-                    if (n <= 0) break
-                    primed += n
+            while (alive()) {
+                runCatching { loopOnTrack(cycle, rate, alive) }
+                    .onFailure { Log.w(TAG, "chime track failed", it) }
+                if (alive()) {
+                    Log.w(TAG, "chime track stopped accepting audio; rebuilding it")
+                    Thread.sleep(REBUILD_DELAY_MS)
                 }
-                track.play()
-                // The gap is baked into the rendered cycle, so each loop iteration is one write.
-                while (playing) {
-                    var off = 0
-                    while (playing && off < cycle.size) off += track.write(cycle, off, cycle.size - off)
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "chime playback failed", e)
-            } finally {
-                runCatching { track.stop() }
-                runCatching { track.release() }
             }
+        }
+    }
+
+    /** Loop [cycle] on one AudioTrack until [alive] goes false or the track dies. */
+    private fun loopOnTrack(cycle: ShortArray, rate: Int, alive: () -> Boolean) {
+        val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        @Suppress("DEPRECATION")
+        val track = AudioTrack(
+            AudioManager.STREAM_ALARM, rate, AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, cycle.size * 2), AudioTrack.MODE_STREAM,
+        )
+        try {
+            // Prime one full cycle BEFORE play(): this device's HAL renders a track that
+            // was started on an empty buffer silently until further writes arrive, which
+            // swallowed the first alarm cycle. The buffer is sized for one cycle; if it takes
+            // less, write() returns 0 while stopped, which only means "full" -- play anyway.
+            // Only a negative result is a dead track here.
+            var dead = false
+            writeFully(cycle.size, alive) { off, len -> track.write(cycle, off, len).also { dead = it < 0 } }
+            if (dead) return
+            track.play()
+            // The gap is baked into the rendered cycle, so each loop iteration is one write.
+            while (alive()) {
+                if (!writeFully(cycle.size, alive) { off, len -> track.write(cycle, off, len) }) return
+            }
+        } finally {
+            runCatching { track.stop() }
+            runCatching { track.release() }
         }
     }
 
@@ -117,7 +145,7 @@ class TimerChime(private val assetFd: (String) -> AssetFileDescriptor? = { null 
     @Synchronized
     fun stop() {
         playing = false
-        worker = null
+        activeRun = null
         player?.let { mp ->
             runCatching { mp.stop() }
             runCatching { mp.release() }
@@ -129,7 +157,7 @@ class TimerChime(private val assetFd: (String) -> AssetFileDescriptor? = { null 
      * Play exactly ONE file/cycle of [tone] at [volume], then stop and release. Best-effort: swallows
      * all failures and never throws. System-alarm tones play the whole file once through MediaPlayer
      * (released on completion); synthesized tones render one AudioTrack cycle on a daemon thread.
-     * Does NOT touch [playing]/[worker]/[player], so it is safe to call while a [start] loop runs
+     * Does NOT touch [playing]/[activeRun]/[player], so it is safe to call while a [start] loop runs
      * (the OS mixes both on the alarm output) and can never leave a loop running. Used by the preview.
      */
     fun playOnce(tone: String, volume: Int) {
@@ -215,5 +243,8 @@ class TimerChime(private val assetFd: (String) -> AssetFileDescriptor? = { null 
         }
     }
 
-    private companion object { const val TAG = "TimerChime" }
+    private companion object {
+        const val TAG = "TimerChime"
+        const val REBUILD_DELAY_MS = 500L
+    }
 }
